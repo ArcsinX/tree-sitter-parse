@@ -6,28 +6,55 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <tree_sitter/api.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#include <io.h>
+#include <wchar.h>
+#include <windows.h>
+
+typedef wchar_t Arg;
+typedef struct _stat64 SourceStat;
+#define ENTRY_POINT wmain
+#define ARG(text) L##text
+#define ARG_FORMAT "%ls"
+#define arg_compare wcscmp
+#define open_source(path) _wfopen(path, L"rb")
+#define stat_source(file, info) _fstat64(_fileno(file), info)
+#define is_regular(mode) (((mode) & _S_IFMT) == _S_IFREG)
+#define path_error _wperror
+#else
+typedef char Arg;
+typedef struct stat SourceStat;
+#define ENTRY_POINT main
+#define ARG(text) text
+#define ARG_FORMAT "%s"
+#define arg_compare strcmp
+#define open_source(path) fopen(path, "rb")
+#define stat_source(file, info) fstat(fileno(file), info)
+#define is_regular(mode) S_ISREG(mode)
+#define path_error perror
+#endif
 
 const TSLanguage *tree_sitter_c(void);
 const TSLanguage *tree_sitter_cpp(void);
 
 enum { PARSED = 0, FAILED = 1, RECOVERED = 2 };
 
-static char *read_source(const char *path, uint32_t *length) {
-    FILE *file = fopen(path, "rb");
+static char *read_source(const Arg *path, uint32_t *length) {
+    FILE *file = open_source(path);
     if (!file) {
-        perror(path);
+        path_error(path);
         return NULL;
     }
-    struct stat info;
-    if (fstat(fileno(file), &info) != 0) {
-        perror(path);
+    SourceStat info;
+    if (stat_source(file, &info) != 0) {
+        path_error(path);
         fclose(file);
         return NULL;
     }
-    if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+    if (!is_regular(info.st_mode) || info.st_size < 0 ||
         (uintmax_t)info.st_size > UINT32_MAX) {
-        fprintf(stderr, "%s: expected a regular file of at most 4 GiB minus one byte\n", path);
+        fprintf(stderr, ARG_FORMAT ": expected a regular file of at most 4 GiB minus one byte\n", path);
         fclose(file);
         return NULL;
     }
@@ -36,7 +63,7 @@ static char *read_source(const char *path, uint32_t *length) {
     if (!source) {
         perror("malloc");
     } else if (fread(source, 1, size, file) != size || fgetc(file) != EOF || ferror(file)) {
-        fprintf(stderr, "%s: could not read entire file or its size changed\n", path);
+        fprintf(stderr, ARG_FORMAT ": could not read entire file or its size changed\n", path);
         free(source);
         source = NULL;
     }
@@ -45,40 +72,50 @@ static char *read_source(const char *path, uint32_t *length) {
     return source;
 }
 
-int main(int argc, char **argv) {
+static double monotonic_seconds(void) {
+#ifdef _WIN32
+    LARGE_INTEGER ticks, frequency;
+    QueryPerformanceCounter(&ticks);
+    QueryPerformanceFrequency(&frequency);
+    return (double)ticks.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec + now.tv_nsec / 1e9;
+#endif
+}
+
+int ENTRY_POINT(int argc, Arg **argv) {
     if ((argc != 3 && argc != 4) ||
-        (strcmp(argv[1], "c") != 0 && strcmp(argv[1], "cpp") != 0) ||
-        (argc == 4 && strcmp(argv[3], "--tree") != 0 && strcmp(argv[3], "--stats") != 0)) {
-        fprintf(stderr, "Usage: %s {c|cpp} FILE [--tree|--stats]\n", argv[0]);
+        (arg_compare(argv[1], ARG("c")) != 0 && arg_compare(argv[1], ARG("cpp")) != 0) ||
+        (argc == 4 && arg_compare(argv[3], ARG("--tree")) != 0 &&
+         arg_compare(argv[3], ARG("--stats")) != 0)) {
+        fprintf(stderr, "Usage: " ARG_FORMAT " {c|cpp} FILE [--tree|--stats]\n", argv[0]);
         return FAILED;
     }
-    bool stats = argc == 4 && strcmp(argv[3], "--stats") == 0;
+    bool stats = argc == 4 && arg_compare(argv[3], ARG("--stats")) == 0;
     uint32_t length;
     char *source = read_source(argv[2], &length);
     if (!source)
         return FAILED;
 
     TSParser *parser = ts_parser_new();
-    const TSLanguage *language = strcmp(argv[1], "c") == 0 ? tree_sitter_c() : tree_sitter_cpp();
+    const TSLanguage *language = arg_compare(argv[1], ARG("c")) == 0 ?
+                                 tree_sitter_c() : tree_sitter_cpp();
     if (!ts_parser_set_language(parser, language)) {
         fprintf(stderr, "Tree-sitter rejected the grammar ABI\n");
         ts_parser_delete(parser);
         free(source);
         return FAILED;
     }
-    struct timespec start, end;
-    if (stats)
-        clock_gettime(CLOCK_MONOTONIC, &start);
+    double start = stats ? monotonic_seconds() : 0;
     TSTree *tree = ts_parser_parse_string(parser, NULL, source, length);
-    if (stats)
-        clock_gettime(CLOCK_MONOTONIC, &end);
+    double elapsed = stats ? monotonic_seconds() - start : 0;
     int result = FAILED;
     if (tree) {
         TSNode root = ts_tree_root_node(tree);
         result = ts_node_has_error(root) ? RECOVERED : PARSED;
         if (stats) {
-            double elapsed = (end.tv_sec - start.tv_sec) +
-                             (end.tv_nsec - start.tv_nsec) / 1e9;
             printf("{\"parse_s\":%.9f,\"nodes\":%" PRIu32 "}\n",
                    elapsed, ts_node_descendant_count(root));
         } else if (argc == 4) {
@@ -89,7 +126,7 @@ int main(int argc, char **argv) {
         }
         ts_tree_delete(tree);
     } else {
-        fprintf(stderr, "%s: Tree-sitter did not return a syntax tree\n", argv[2]);
+        fprintf(stderr, ARG_FORMAT ": Tree-sitter did not return a syntax tree\n", argv[2]);
     }
     ts_parser_delete(parser);
     free(source);

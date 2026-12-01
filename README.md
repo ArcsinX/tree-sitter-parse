@@ -18,14 +18,16 @@ peak of 39.25 MiB.
 
 ## Build and run
 
-Requirements are Python 3.10+, Git, CMake 3.18+, and a C compiler on macOS or
-Linux. CMake uses checksum-verified Tree-sitter runtime and grammar archives
-from the local Cargo cache when available, or downloads them from crates.io.
-The benchmark and plotting script use the Python standard library.
+Building the native parser requires CMake 3.18+ and a C11 compiler. It builds
+from the checksum-verified Tree-sitter runtime and C/C++ grammar sources
+bundled in [`vendor/`](vendor/README.md). GitHub Actions builds the native
+parser on Windows, Linux, and macOS.
+
+The RSS benchmark requires Python 3.10+ and Git on macOS or Linux.
 
 ```sh
 cmake -S . -B build
-cmake --build build --parallel 1
+cmake --build build --config Release --parallel 1
 python3 benchmark.py --root ../llvm-project --out results-repeat
 ```
 
