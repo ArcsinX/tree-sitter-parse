@@ -120,8 +120,12 @@ requests child RSS samples every 2 ms and samples its own RSS every 20 ms
 during the parse loop by default. Scheduling and process lifetime affect sample
 spacing. On macOS the driver reads RSS via `proc_pid_rusage` and on Linux it
 reads `VmRSS` from procfs. It collects the kernel's lifetime high-water mark
-with `wait4` for each child, including parses too short for a useful live
-sample. A peak plotted at exit does not identify the instant it occurred.
+with `wait4` on macOS. On Linux the parser reports `VmHWM` from its own
+`/proc/self/status` before exit, which measures the parser's executable
+image independently of the Python launcher's pre-exec high-water mark.
+Rebuild the parser before running the updated Linux benchmark. If a Linux
+parser exits before reporting, its CSV row contains the largest live sample
+available. A peak plotted at exit does not identify the instant it occurred.
 Python's reported maximum is the maximum of its live samples.
 
 To redraw a small time window after finding a file's start and end in

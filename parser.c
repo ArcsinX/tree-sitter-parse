@@ -118,19 +118,53 @@ static double monotonic_seconds(void) {
 #endif
 }
 
+#ifdef __linux__
+static bool process_peak_rss(uint64_t *bytes) {
+    // The procfs high-water mark belongs to this executable's address space.
+    FILE *status = fopen("/proc/self/status", "r");
+    if (!status) {
+        perror("/proc/self/status");
+        return false;
+    }
+    char line[256];
+    uint64_t kib;
+    while (fgets(line, sizeof(line), status)) {
+        if (sscanf(line, "VmHWM: %" SCNu64, &kib) == 1) {
+            fclose(status);
+            *bytes = kib * 1024;
+            return true;
+        }
+    }
+    fclose(status);
+    fprintf(stderr, "Could not read VmHWM from /proc/self/status\n");
+    return false;
+}
+
+static bool print_peak_rss(void) {
+    uint64_t peak;
+    return process_peak_rss(&peak) && printf("%" PRIu64 "\n", peak) >= 0 && fflush(stdout) == 0;
+}
+#endif
+
 int ENTRY_POINT(int argc, Arg **argv) {
     if (argc == 2 && arg_compare(argv[1], ARG("--allocator-info")) == 0)
         return print_allocator_info();
+    bool peak_rss = false;
+#ifdef __linux__
+    if (argc == 2 && arg_compare(argv[1], ARG("--peak-rss")) == 0)
+        return print_peak_rss() ? PARSED : FAILED;
+    peak_rss = argc == 4 && arg_compare(argv[3], ARG("--peak-rss")) == 0;
+#endif
+    bool stats = argc == 4 && arg_compare(argv[3], ARG("--stats")) == 0;
+    bool print_tree = argc == 4 && arg_compare(argv[3], ARG("--tree")) == 0;
     if ((argc != 3 && argc != 4) ||
         (arg_compare(argv[1], ARG("c")) != 0 && arg_compare(argv[1], ARG("cpp")) != 0) ||
-        (argc == 4 && arg_compare(argv[3], ARG("--tree")) != 0 &&
-         arg_compare(argv[3], ARG("--stats")) != 0)) {
+        (argc == 4 && !print_tree && !stats && !peak_rss)) {
         fprintf(stderr, "Usage: " ARG_FORMAT " {c|cpp} FILE [--tree|--stats] or "
                         ARG_FORMAT " --allocator-info\n",
                 argv[0], argv[0]);
         return FAILED;
     }
-    bool stats = argc == 4 && arg_compare(argv[3], ARG("--stats")) == 0;
 #ifdef TS_USE_JEMALLOC
     ts_set_allocator(malloc, calloc, realloc, free);
 #endif
@@ -152,13 +186,13 @@ int ENTRY_POINT(int argc, Arg **argv) {
     TSTree *tree = ts_parser_parse_string(parser, NULL, source, length);
     double elapsed = stats ? monotonic_seconds() - start : 0;
     int result = FAILED;
+    uint32_t nodes = 0;
     if (tree) {
         TSNode root = ts_tree_root_node(tree);
         result = ts_node_has_error(root) ? RECOVERED : PARSED;
         if (stats) {
-            printf("{\"parse_s\":%.9f,\"nodes\":%" PRIu32 "}\n",
-                   elapsed, ts_node_descendant_count(root));
-        } else if (argc == 4) {
+            nodes = ts_node_descendant_count(root);
+        } else if (print_tree) {
             char *expression = ts_node_string(root);
             if (!expression || puts(expression) == EOF || fflush(stdout) != 0)
                 result = FAILED;
@@ -170,5 +204,21 @@ int ENTRY_POINT(int argc, Arg **argv) {
     }
     ts_parser_delete(parser);
     free(source);
+    if (result == FAILED)
+        return result;
+#ifdef __linux__
+    if (peak_rss && !print_peak_rss())
+        return FAILED;
+    if (stats) {
+        uint64_t peak;
+        if (!process_peak_rss(&peak))
+            return FAILED;
+        printf("{\"parse_s\":%.9f,\"nodes\":%" PRIu32 ",\"peak_rss_bytes\":%" PRIu64 "}\n",
+               elapsed, nodes, peak);
+    }
+#else
+    if (stats)
+        printf("{\"parse_s\":%.9f,\"nodes\":%" PRIu32 "}\n", elapsed, nodes);
+#endif
     return result;
 }

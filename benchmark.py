@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import signal
 import stat
+import subprocess
 import sys
 from tempfile import mkdtemp
 import time
@@ -46,6 +47,13 @@ def parser_environment():
         filter(None, (config, environment.get("TS_JE_MALLOC_CONF")))
     )
     return environment
+
+
+def linux_peak_report(report):
+    value = report.strip()
+    if not value.isdigit():
+        raise ValueError("expected a Linux parser VmHWM report in bytes")
+    return int(value)
 
 
 class MacRusage(ctypes.Structure):
@@ -147,14 +155,18 @@ class Timeline:
 
 def parse_file(binary, source, file_id, name, language, timeline, rss_limit, progress_label,
                environment):
-    # The worker keeps stdout open until exit. Polling this pipe wakes the parent
-    # as soon as a short parse finishes, without waiting out the sample interval.
+    linux = sys.platform == "linux"
+    argv = [binary, language, str(source)]
+    if linux:
+        argv.append("--peak-rss")
+    # The pipe wakes the sampler on worker exit, and also carries the Linux
+    # parser's own VmHWM report.
     read_fd, write_fd = os.pipe()
     pid = None
     start = timeline.elapsed()
     try:
         pid = os.posix_spawn(
-            binary, [binary, language, str(source)], environment,
+            binary, argv, environment,
             file_actions=[(os.POSIX_SPAWN_DUP2, write_fd, 1)],
         )
     finally:
@@ -163,17 +175,27 @@ def parse_file(binary, source, file_id, name, language, timeline, rss_limit, pro
             os.close(read_fd)
 
     sample_count = 0
+    sample_peak = 0
+    report = bytearray()
     alerted = False
     try:
         while True:
             timeline.sample_parent()
             _, rss = timeline.sample(pid, "parser", file_id)
             sample_count += bool(rss)
+            sample_peak = max(sample_peak, rss)
             if rss_limit is not None and not alerted and rss > rss_limit:
                 alerted = True
                 print(f"  LIVE OVER  {rss / MIB:.2f} MiB  {progress_label}", flush=True)
             if select.select([read_fd], [], [], timeline.interval)[0]:
-                break
+                if not linux:
+                    break
+                part = os.read(read_fd, 128)
+                if not part:
+                    break
+                report.extend(part)
+                if len(report) > 128:
+                    raise ValueError("Linux parser produced an invalid peak RSS report")
         _, status, usage = os.wait4(pid, 0)
     except BaseException:
         try:
@@ -190,9 +212,12 @@ def parse_file(binary, source, file_id, name, language, timeline, rss_limit, pro
         os.close(read_fd)
     end = timeline.elapsed()
     exit_code = os.waitstatus_to_exitcode(status)
-    peak = usage.ru_maxrss
-    if sys.platform == "linux":
-        peak *= 1024
+    if not linux:
+        peak = usage.ru_maxrss
+    elif exit_code in (0, 2):
+        peak = linux_peak_report(report)
+    else:
+        peak = sample_peak
     return (file_id, pid, name, language, f"{start:.9f}", f"{end:.9f}",
             exit_code, peak, sample_count)
 
@@ -246,6 +271,16 @@ def main():
         parser.error(f"native parser is missing or is not executable: {binary}")
     read_rss = rss_reader()
     environment = parser_environment()
+    if sys.platform == "linux":
+        try:
+            report = subprocess.check_output([binary, "--peak-rss"], env=environment,
+                                             stderr=subprocess.PIPE)
+            linux_peak_report(report)
+        except subprocess.CalledProcessError as error:
+            details = error.stderr.decode(errors="replace").strip()
+            parser.error(f"could not query parser VmHWM. Rebuild the parser if it lacks --peak-rss. {details}")
+        except (ValueError, OSError) as error:
+            parser.error(f"could not query parser VmHWM: {error}")
     if read_rss(os.getpid()) is None:
         parser.error("could not read the Python process RSS")
     try:
@@ -302,6 +337,8 @@ def main():
             try:
                 result = parse_file(binary, source, file_id, name, language, timeline, rss_limit,
                                     progress_label, environment)
+            except ValueError as error:
+                parser.error(f"{progress_label}: {error}")
             except KeyboardInterrupt:
                 interrupted = True
                 print("Interrupted. Saving completed-file results.", file=sys.stderr)
@@ -342,6 +379,7 @@ def main():
         "python_peak_sampled_rss_bytes": timeline.parent_peak,
         "max_parser_peak_rss_bytes": highest[-2] if highest else 0,
         "max_parser_peak_path": highest[2] if highest else None,
+        "parser_peak_source": "procfs VmHWM" if sys.platform == "linux" else "wait4 ru_maxrss",
     }
     if args.revision:
         summary["head"] = args.revision
