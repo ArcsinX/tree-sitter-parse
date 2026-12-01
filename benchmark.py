@@ -11,14 +11,41 @@ import select
 import signal
 import stat
 import sys
+from tempfile import mkdtemp
 import time
 
 HERE = Path(__file__).resolve().parent
 MIB = 1024 ** 2
+DEFAULT_MALLOC_CONF = "dirty_decay_ms:0,muzzy_decay_ms:0"
 CPP_EXTENSIONS = set(
     ".C .H .cc .cp .cpp .cxx .c++ .hh .hp .hpp .hxx .h++ .ipp .inl .tcc "
     ".tpp .ixx .cppm .ccm .cxxm .c++m .mpp .inc .def".split()
 )
+
+
+def default_binary():
+    build = HERE / "build"
+    selection = build / "benchmark-parser.txt"
+    if selection.is_file():
+        names = (selection.read_text(encoding="utf-8").strip(),)
+    else:
+        names = ("ts_parse_jemalloc", "ts_parse")
+    for name in names:
+        for directory in (build, build / "Release"):
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    return build / names[0]
+
+
+def parser_environment():
+    environment = os.environ.copy()
+    config = environment.setdefault("MALLOC_CONF", DEFAULT_MALLOC_CONF)
+    # jemalloc's symbol prefix also changes the name of its environment variable.
+    environment["TS_JE_MALLOC_CONF"] = ",".join(
+        filter(None, (config, environment.get("TS_JE_MALLOC_CONF")))
+    )
+    return environment
 
 
 class MacRusage(ctypes.Structure):
@@ -118,7 +145,8 @@ class Timeline:
             self.next_parent_sample = now + max(self.interval, 0.020)
 
 
-def parse_file(binary, source, file_id, name, language, timeline, rss_limit, progress_label):
+def parse_file(binary, source, file_id, name, language, timeline, rss_limit, progress_label,
+               environment):
     # The worker keeps stdout open until exit. Polling this pipe wakes the parent
     # as soon as a short parse finishes, without waiting out the sample interval.
     read_fd, write_fd = os.pipe()
@@ -126,7 +154,7 @@ def parse_file(binary, source, file_id, name, language, timeline, rss_limit, pro
     start = timeline.elapsed()
     try:
         pid = os.posix_spawn(
-            binary, [binary, language, str(source)], os.environ,
+            binary, [binary, language, str(source)], environment,
             file_actions=[(os.POSIX_SPAWN_DUP2, write_fd, 1)],
         )
     finally:
@@ -172,9 +200,10 @@ def parse_file(binary, source, file_id, name, language, timeline, rss_limit, pro
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=HERE.parent / "llvm-project")
-    parser.add_argument("--binary", type=Path, default=HERE / "build" / "ts_parse")
-    parser.add_argument("--out", type=Path, default=HERE / "results",
-                        help="a new directory for the samples, per-file results and graph")
+    parser.add_argument("--binary", type=Path,
+                        help="parser executable (default: prefer the jemalloc build when available)")
+    parser.add_argument("--out", type=Path,
+                        help="new output directory (default: a fresh run directory under results/)")
     parser.add_argument("--interval-ms", type=float, default=2.0)
     parser.add_argument("--header-language", choices=("c", "cpp"), default="cpp")
     parser.add_argument("--limit", type=int, help="only process the first N matched files")
@@ -201,7 +230,7 @@ def main():
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"source directory does not exist: {root}")
-    excluded_dirs = {args.out.resolve()}
+    excluded_dirs = {args.out.resolve()} if args.out is not None else set()
     overlay = args.overlay.resolve() if args.overlay is not None else None
     if overlay is not None:
         if not overlay.is_dir() or overlay == root:
@@ -212,10 +241,11 @@ def main():
         if entry.is_absolute() or not excluded.is_relative_to(root) or excluded == root:
             parser.error(f"--exclude-dir must name a subdirectory of --root: {entry}")
         excluded_dirs.add(excluded)
-    binary = str(args.binary.resolve())
+    binary = str((args.binary if args.binary is not None else default_binary()).resolve())
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         parser.error(f"native parser is missing or is not executable: {binary}")
     read_rss = rss_reader()
+    environment = parser_environment()
     if read_rss(os.getpid()) is None:
         parser.error("could not read the Python process RSS")
     try:
@@ -239,9 +269,19 @@ def main():
     files = files[:args.limit]
     if not files:
         parser.error(f"no matching source files in {root}")
-    args.out.mkdir(parents=True)
+    try:
+        if args.out is None:
+            results_root = HERE / "results"
+            results_root.mkdir(exist_ok=True)
+            args.out = Path(mkdtemp(prefix="run-", dir=results_root))
+        else:
+            args.out.mkdir(parents=True)
+    except OSError as error:
+        parser.error(f"could not create the result directory: {error}")
 
     print(f"Parsing {len(files):,} files from {root}, one process at a time", flush=True)
+    print(f"Parser: {binary}", flush=True)
+    print(f"Results: {args.out.resolve()}", flush=True)
     recovered = failures = 0
     completed = over_limit = 0
     interrupted = stopped_for_limit = False
@@ -261,7 +301,7 @@ def main():
             progress_label = f"[{file_id:,}/{len(files):,}] {name}"
             try:
                 result = parse_file(binary, source, file_id, name, language, timeline, rss_limit,
-                                    progress_label)
+                                    progress_label, environment)
             except KeyboardInterrupt:
                 interrupted = True
                 print("Interrupted. Saving completed-file results.", file=sys.stderr)
@@ -294,7 +334,7 @@ def main():
         elapsed = timeline.elapsed()
 
     summary = {
-        "root": str(root), "platform": sys.platform,
+        "root": str(root), "platform": sys.platform, "binary": binary,
         "header_language": args.header_language, "parser_interval_ms": args.interval_ms,
         "python_interval_ms": max(20, args.interval_ms),
         "files": completed, "recovered": recovered, "failed": failures,

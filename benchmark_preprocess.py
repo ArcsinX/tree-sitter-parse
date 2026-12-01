@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
+from benchmark import parser_environment
 
 HERE = Path(__file__).resolve().parent
 CASES = {
@@ -29,10 +30,10 @@ CASES = {
 PARSER_FIELDS = ("wall_s", "parse_s", "peak_rss_bytes")
 
 
-def measure(argv, accepted_codes):
+def measure(argv, accepted_codes, environment=None):
     with TemporaryFile() as stream:
         start = time.perf_counter()
-        pid = os.posix_spawn(argv[0], argv, os.environ,
+        pid = os.posix_spawn(argv[0], argv, os.environ if environment is None else environment,
                              file_actions=[(os.POSIX_SPAWN_DUP2, stream.fileno(), 1)])
         try:
             _, status, usage = os.wait4(pid, 0)
@@ -54,7 +55,7 @@ def measure(argv, accepted_codes):
 
 
 def parse(binary, grammar, path):
-    return measure([binary, grammar, str(path), "--stats"], {0, 2})
+    return measure([binary, grammar, str(path), "--stats"], {0, 2}, parser_environment())
 
 
 def manifest_flags(root, manifest):

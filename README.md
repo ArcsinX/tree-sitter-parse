@@ -24,6 +24,10 @@ grammars in `vendor/`. CMake verifies the archives, extracts them into the
 build directory, and compiles them into the executable. The build works
 offline from a source checkout or a source ZIP.
 
+On native macOS and Linux builds, CMake also builds the bundled jemalloc
+5.4.0 source with GNU Make and links it into `ts_parse_jemalloc`. Use
+`-DTS_WITH_JEMALLOC=OFF` for a system-allocator-only build.
+
 The RSS benchmark and plotting scripts use Python 3.10+ with its standard
 library. RSS measurement runs on macOS and Linux, including WSL.
 
@@ -33,10 +37,16 @@ cmake --build build --config Release --parallel 1
 python3 benchmark.py --root /path/to/source --out results-repeat
 ```
 
-Choose a new output directory for each run. Defaults are `../llvm-project`,
-`build/ts_parse`, and `results`, relative to these scripts. Use
-`--limit 100 --out build/quick-run` for a short run. With a multi-config
-generator, pass `--binary build/Release/ts_parse`.
+The source directory defaults to `../llvm-project`. The benchmark uses the
+parser selected by CMake in `build/`: `ts_parse_jemalloc` when enabled and
+`ts_parse` for the system allocator. It also checks `build/Release/` for
+multi-config builds. Use `--binary` to select an executable explicitly.
+Each run prints the selected binary and
+creates a fresh folder under `results/`. Use `--out` to choose a new output
+directory explicitly, or `--limit 100` for a short run.
+
+Without `--overlay`, the parser reads the original paths directly and the
+benchmark writes only its reports to the output directory.
 
 To print an individual syntax tree:
 
@@ -44,7 +54,8 @@ To print an individual syntax tree:
 build/ts_parse cpp ../llvm-project/llvm/lib/Support/CommandLine.cpp --tree
 ```
 
-On Windows, a Visual Studio C compiler can build the standalone parser.
+On native Windows, a Visual Studio C compiler builds the standalone parser
+with the system allocator.
 Run these commands from a Visual Studio Developer PowerShell:
 
 ```powershell
@@ -53,7 +64,8 @@ cmake --build build --config Release --parallel 1
 .\build\Release\ts_parse.exe cpp C:\path\to\source.cpp --tree
 ```
 
-For RSS measurement on Windows, build and run the Linux benchmark inside WSL.
+For RSS measurement with bundled jemalloc on Windows, build and run inside
+WSL.
 
 Exit code 0 means the tree has no syntax errors, 2 means the tree contains
 recovery nodes or missing syntax, and 1 means parsing or reading the file
@@ -79,16 +91,15 @@ The original published LLVM measurements used Git's tracked-file list.
 ### Watch a parser RSS threshold
 
 ```sh
-python3 benchmark.py --root /path/to/source --out results-50 \
-  --rss-limit-mib 50 --stop-after-over-limit 5
+python3 benchmark.py --root /path/to/source --rss-limit-mib 50
 ```
 
 The driver prints `OK` or `OVER` with each completed file's peak parser
 RSS. A sampled crossing also prints `LIVE OVER` while parsing. The
-threshold is a measurement target. The optional stop count stops the run
+threshold is a measurement target. `--stop-after-over-limit 5` stops the run
 after that many completed files exceed the threshold and exits with status
 3. Ctrl-C also saves the completed-file results. To raise the threshold,
-start another run with a higher value and a new output directory.
+start another run with a higher value.
 
 Lowercase `.c` selects the C grammar. Ambiguous `.h` headers default to C++;
 use `--header-language c` to select C for those headers. The other supported
@@ -131,6 +142,53 @@ python3 plot_rss.py results-repeat-filtered --linear --output results-repeat-fil
 The filter preserves the original elapsed times and Python RSS samples. It
 reads excluded file sizes from the benchmark checkout. Use `--source-root`
 if that checkout has moved.
+
+## Compare jemalloc with the system allocator
+
+The `ts_parse_jemalloc` binary routes the source buffer and
+Tree-sitter allocations through jemalloc. The Python driver continues to use
+its normal allocator. The comparison uses jemalloc 5.4.0 built with a symbol
+prefix so its runtime settings are isolated from other allocators. CMake
+builds it from the pinned source archive in `vendor/`.
+
+```sh
+cmake -S . -B build -DTS_WITH_JEMALLOC=ON
+cmake --build build --config Release --parallel 1
+build/ts_parse_jemalloc --allocator-info
+```
+
+The bundled allocator defaults to zero dirty and muzzy decay. The Python
+driver sets `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0` for its parser
+children unless `MALLOC_CONF` is already set. It forwards that configuration
+to the prefixed jemalloc environment variable. `--allocator-info` reports
+the effective values in the executable.
+
+Run the three configurations sequentially against the same checkout. This
+build uses `TS_JE_MALLOC_CONF` for runtime settings. Its effective default is
+`retain:true` on the tested arm64 macOS host.
+
+```sh
+mkdir -p allocator-runs
+unset MALLOC_CONF TS_JE_MALLOC_CONF
+
+build/ts_parse --allocator-info > allocator-runs/system-allocator.json
+python3 benchmark.py --binary build/ts_parse --out allocator-runs/system
+
+build/ts_parse_jemalloc --allocator-info > allocator-runs/jemalloc-default-allocator.json
+python3 benchmark.py --binary build/ts_parse_jemalloc --out allocator-runs/jemalloc-default
+
+export TS_JE_MALLOC_CONF=retain:false
+build/ts_parse_jemalloc --allocator-info > allocator-runs/jemalloc-retain-false-allocator.json
+python3 benchmark.py --binary build/ts_parse_jemalloc --out allocator-runs/jemalloc-retain-false
+unset TS_JE_MALLOC_CONF
+
+python3 compare_allocators.py allocator-runs
+```
+
+`rss-comparison.svg` places the three runs end to end on one linear RSS
+timeline, omitting setup time. `per-file-peaks.csv` pairs the three lifetime
+peaks by file. Each run directory contains its timestamped live samples and
+per-process results.
 
 ## Shorten generated tables for structural parsing
 

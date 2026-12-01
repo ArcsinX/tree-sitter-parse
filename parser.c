@@ -35,6 +35,13 @@ typedef struct stat SourceStat;
 #define path_error perror
 #endif
 
+#ifdef TS_USE_JEMALLOC
+// Use the configured jemalloc symbols for this file's allocations.
+#include <sys/types.h>
+#define JEMALLOC_MANGLE
+#include <jemalloc/jemalloc.h>
+#endif
+
 const TSLanguage *tree_sitter_c(void);
 const TSLanguage *tree_sitter_cpp(void);
 
@@ -72,6 +79,32 @@ static char *read_source(const Arg *path, uint32_t *length) {
     return source;
 }
 
+static int print_allocator_info(void) {
+#ifdef TS_USE_JEMALLOC
+    const char *version;
+    bool retain;
+    ssize_t dirty_decay_ms, muzzy_decay_ms;
+    size_t version_size = sizeof(version);
+    size_t retain_size = sizeof(retain);
+    size_t dirty_size = sizeof(dirty_decay_ms);
+    size_t muzzy_size = sizeof(muzzy_decay_ms);
+    if (mallctl("version", &version, &version_size, NULL, 0) != 0 ||
+        mallctl("opt.retain", &retain, &retain_size, NULL, 0) != 0 ||
+        mallctl("opt.dirty_decay_ms", &dirty_decay_ms, &dirty_size, NULL, 0) != 0 ||
+        mallctl("opt.muzzy_decay_ms", &muzzy_decay_ms, &muzzy_size, NULL, 0) != 0) {
+        fprintf(stderr, "Could not query jemalloc settings\n");
+        return FAILED;
+    }
+    printf("{\"allocator\":\"jemalloc\",\"version\":\"%s\",\"retain\":%s,"
+           "\"dirty_decay_ms\":%jd,\"muzzy_decay_ms\":%jd}\n",
+           version, retain ? "true" : "false",
+           (intmax_t)dirty_decay_ms, (intmax_t)muzzy_decay_ms);
+#else
+    puts("{\"allocator\":\"system\"}");
+#endif
+    return PARSED;
+}
+
 static double monotonic_seconds(void) {
 #ifdef _WIN32
     LARGE_INTEGER ticks, frequency;
@@ -86,14 +119,21 @@ static double monotonic_seconds(void) {
 }
 
 int ENTRY_POINT(int argc, Arg **argv) {
+    if (argc == 2 && arg_compare(argv[1], ARG("--allocator-info")) == 0)
+        return print_allocator_info();
     if ((argc != 3 && argc != 4) ||
         (arg_compare(argv[1], ARG("c")) != 0 && arg_compare(argv[1], ARG("cpp")) != 0) ||
         (argc == 4 && arg_compare(argv[3], ARG("--tree")) != 0 &&
          arg_compare(argv[3], ARG("--stats")) != 0)) {
-        fprintf(stderr, "Usage: " ARG_FORMAT " {c|cpp} FILE [--tree|--stats]\n", argv[0]);
+        fprintf(stderr, "Usage: " ARG_FORMAT " {c|cpp} FILE [--tree|--stats] or "
+                        ARG_FORMAT " --allocator-info\n",
+                argv[0], argv[0]);
         return FAILED;
     }
     bool stats = argc == 4 && arg_compare(argv[3], ARG("--stats")) == 0;
+#ifdef TS_USE_JEMALLOC
+    ts_set_allocator(malloc, calloc, realloc, free);
+#endif
     uint32_t length;
     char *source = read_source(argv[2], &length);
     if (!source)
