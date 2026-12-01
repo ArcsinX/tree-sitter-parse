@@ -42,17 +42,19 @@ def time_ticks(start, end):
 def read_points(directory, start, end):
     samples = []
     peaks = []
-    with (directory / "rss.csv").open(newline="") as source:
+    completed = set()
+    with (directory / "files.csv").open(newline="", encoding="utf-8", errors="surrogateescape") as source:
         for row in csv.DictReader(source):
-            elapsed = float(row["elapsed_s"])
-            if row["process"] == "parser" and start <= elapsed <= end:
-                samples.append((elapsed, int(row["rss_bytes"])))
-    with (directory / "files.csv").open(newline="") as source:
-        for row in csv.DictReader(source):
+            completed.add(row["file_id"])
             elapsed = float(row["end_s"])
             peak = int(row["peak_rss_bytes"])
             if start <= elapsed <= end and peak:
                 peaks.append((elapsed, peak))
+    with (directory / "rss.csv").open(newline="") as source:
+        for row in csv.DictReader(source):
+            elapsed = float(row["elapsed_s"])
+            if row["process"] == "parser" and row["file_id"] in completed and start <= elapsed <= end:
+                samples.append((elapsed, int(row["rss_bytes"])))
     return samples, peaks
 
 
@@ -63,7 +65,9 @@ def render(directory, output=None, start=0.0, end=None, *, linear=False):
     if not 0 <= start < end <= duration:
         raise ValueError(f"expected 0 <= start < end <= {duration:.9f} s")
     run = PlotRun(start, end, "", *read_points(directory, start, end))
-    subtitle = f"{summary['files']:,} files · {summary['head'][:12]}"
+    subtitle = f"{summary['files']:,} files"
+    if summary.get("head"):
+        subtitle += f" · {summary['head'][:12]}"
     if "excluded_files" in summary:
         subtitle += (
             f" · {summary['excluded_files']} files excluded at "

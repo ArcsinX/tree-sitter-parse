@@ -57,6 +57,44 @@ def parse(binary, grammar, path):
     return measure([binary, grammar, str(path), "--stats"], {0, 2})
 
 
+def manifest_flags(root, manifest):
+    plan = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(plan, dict) or not plan:
+        raise ValueError("manifest must be a nonempty object keyed by relative source path")
+    replacements = {}
+    for relative, rule in plan.items():
+        path = Path(relative)
+        source = root / path
+        if (path.is_absolute() or path.as_posix() != relative or ".." in path.parts
+                or source.resolve() != source or not source.is_file()):
+            raise ValueError(f"manifest entry must name a regular file inside --root: {relative}")
+        if isinstance(rule, dict) and rule.get("string_pairs") is True and len(rule) == 1:
+            flags = ("--string-pairs",)
+        elif isinstance(rule, dict) and len(rule) == 1 and isinstance(arrays := rule.get("arrays"), list):
+            if not arrays or not all(isinstance(name, str) and name.isascii() and name.isidentifier()
+                                     for name in arrays) or len(set(arrays)) != len(arrays):
+                raise ValueError(f"{relative}: arrays must contain unique C/C++ identifiers")
+            flags = tuple(arg for name in arrays for arg in ("--array", name))
+        else:
+            raise ValueError(f"{relative}: specify arrays or string_pairs")
+        replacements[relative] = flags
+    return replacements
+
+
+def stage(root, output, manifest=None):
+    plan = ({relative: flags for relative, (_, flags) in CASES.items() if flags}
+            if manifest is None else manifest_flags(root, manifest))
+    output.mkdir(parents=True)
+    replacements = []
+    for relative, flags in plan.items():
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        result = measure([sys.executable, str(HERE / "preprocess_payloads.py"),
+                          str(root / relative), str(target), *flags], {0})
+        replacements.append({"path": relative, **result})
+    return replacements
+
+
 def benchmark(root, binary, output, trials):
     output.mkdir(parents=True)
     all_trials = []
@@ -124,10 +162,17 @@ if __name__ == "__main__":
     cli.add_argument("--binary", type=Path, default=HERE / "build" / "ts_parse")
     cli.add_argument("--out", type=Path, default=HERE / "results" / "preprocessing")
     cli.add_argument("--trials", type=int, default=5)
+    cli.add_argument("--stage", type=Path, help="only stage shortened copies in a new overlay directory")
+    cli.add_argument("--manifest", type=Path, help="JSON table selection to use with --stage")
     args = cli.parse_args()
+    if args.manifest is not None and args.stage is None:
+        cli.error("--manifest requires --stage")
     if args.trials < 1:
         cli.error("trials must be positive")
     try:
-        benchmark(args.root.resolve(), str(args.binary.resolve()), args.out, args.trials)
+        if args.stage is not None:
+            print(json.dumps(stage(args.root.resolve(), args.stage, args.manifest), indent=2))
+        else:
+            benchmark(args.root.resolve(), str(args.binary.resolve()), args.out, args.trials)
     except (OSError, ValueError) as error:
         cli.error(str(error))

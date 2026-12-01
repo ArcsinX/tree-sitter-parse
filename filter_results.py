@@ -16,7 +16,7 @@ def filter_results(source, output, threshold_mib, source_root):
     root = source_root if source_root is not None else Path(summary["root"])
     threshold_bytes = threshold_mib * MIB
 
-    with (source / "files.csv").open(newline="") as stream:
+    with (source / "files.csv").open(newline="", encoding="utf-8", errors="surrogateescape") as stream:
         reader = csv.DictReader(stream)
         fields = reader.fieldnames
         excluded, kept = [], []
@@ -34,11 +34,12 @@ def filter_results(source, output, threshold_mib, source_root):
     ]
 
     output.mkdir(parents=True)
-    with (output / "excluded-files.csv").open("w", newline="") as stream:
+    with (output / "excluded-files.csv").open("w", newline="", encoding="utf-8",
+                                             errors="surrogateescape") as stream:
         writer = csv.writer(stream)
         writer.writerow(("file_id", "path", "file_size_bytes", "peak_rss_bytes"))
         writer.writerows(excluded_details)
-    with (output / "files.csv").open("w", newline="") as stream:
+    with (output / "files.csv").open("w", newline="", encoding="utf-8", errors="surrogateescape") as stream:
         writer = csv.DictWriter(stream, fields)
         writer.writeheader()
         writer.writerows(kept)

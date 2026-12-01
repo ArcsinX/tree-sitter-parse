@@ -9,11 +9,12 @@ import os
 from pathlib import Path
 import select
 import signal
-import subprocess
+import stat
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+MIB = 1024 ** 2
 CPP_EXTENSIONS = set(
     ".C .H .cc .cp .cpp .cxx .c++ .hh .hp .hpp .hxx .h++ .ipp .inl .tcc "
     ".tpp .ixx .cppm .ccm .cxxm .c++m .mpp .inc .def".split()
@@ -60,28 +61,34 @@ def rss_reader():
     raise SystemExit("RSS sampling requires macOS or Linux")
 
 
-def tracked_sources(root, header_language):
-    tracked = subprocess.check_output(["git", "-C", root, "ls-files", "-z", "--cached"])
+def source_files(root, header_language, excluded_dirs=()):
+    excluded = set(excluded_dirs)
     files = []
-    seen = set()
-    for path in tracked.split(b"\0"):
-        if not path or path in seen:
-            continue
-        seen.add(path)
-        name = os.fsdecode(path)
-        suffix = os.path.splitext(name)[1]
-        if suffix == ".c":
-            language = "c"
-        elif suffix.lower() == ".h" and suffix != ".H":
-            language = header_language
-        elif suffix in CPP_EXTENSIONS or suffix.lower() in CPP_EXTENSIONS:
-            language = "cpp"
-        else:
-            continue
-        source = root / name
-        if not source.is_symlink() and source.is_file():
-            files.append((name, language))
-    return files
+
+    def walk_error(error):
+        raise error
+
+    for directory, subdirs, names in os.walk(root, onerror=walk_error, followlinks=False):
+        directory = Path(directory)
+        subdirs[:] = [name for name in subdirs
+                      if name not in {".git", ".hg", ".svn"} and directory / name not in excluded]
+        for name in names:
+            suffix = os.path.splitext(name)[1]
+            if suffix == ".c":
+                language = "c"
+            elif suffix.lower() == ".h" and suffix != ".H":
+                language = header_language
+            elif suffix in CPP_EXTENSIONS or suffix.lower() in CPP_EXTENSIONS:
+                language = "cpp"
+            else:
+                continue
+            path = directory / name
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    files.append((path.relative_to(root).as_posix(), language))
+            except FileNotFoundError:
+                continue
+    return sorted(files)
 
 
 class Timeline:
@@ -111,7 +118,7 @@ class Timeline:
             self.next_parent_sample = now + max(self.interval, 0.020)
 
 
-def parse_file(binary, root, file_id, name, language, timeline):
+def parse_file(binary, source, file_id, name, language, timeline, rss_limit, progress_label):
     # The worker keeps stdout open until exit. Polling this pipe wakes the parent
     # as soon as a short parse finishes, without waiting out the sample interval.
     read_fd, write_fd = os.pipe()
@@ -119,7 +126,7 @@ def parse_file(binary, root, file_id, name, language, timeline):
     start = timeline.elapsed()
     try:
         pid = os.posix_spawn(
-            binary, [binary, language, str(root / name)], os.environ,
+            binary, [binary, language, str(source)], os.environ,
             file_actions=[(os.POSIX_SPAWN_DUP2, write_fd, 1)],
         )
     finally:
@@ -128,20 +135,28 @@ def parse_file(binary, root, file_id, name, language, timeline):
             os.close(read_fd)
 
     sample_count = 0
+    alerted = False
     try:
         while True:
             timeline.sample_parent()
             _, rss = timeline.sample(pid, "parser", file_id)
             sample_count += bool(rss)
+            if rss_limit is not None and not alerted and rss > rss_limit:
+                alerted = True
+                print(f"  LIVE OVER  {rss / MIB:.2f} MiB  {progress_label}", flush=True)
             if select.select([read_fd], [], [], timeline.interval)[0]:
                 break
         _, status, usage = os.wait4(pid, 0)
     except BaseException:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+        except ChildProcessError:
             pass
-        os.waitpid(pid, 0)
         raise
     finally:
         os.close(read_fd)
@@ -163,31 +178,77 @@ def main():
     parser.add_argument("--interval-ms", type=float, default=2.0)
     parser.add_argument("--header-language", choices=("c", "cpp"), default="cpp")
     parser.add_argument("--limit", type=int, help="only process the first N matched files")
+    parser.add_argument("--exclude-dir", type=Path, action="append", default=[],
+                        help="skip this directory relative to --root (repeatable)")
+    parser.add_argument("--revision", help="optional revision label for the result metadata")
+    parser.add_argument("--overlay", type=Path,
+                        help="directory of replacement inputs at their original relative paths")
+    parser.add_argument("--rss-limit-mib", type=float,
+                        help="report each file against this parser peak RSS threshold in MiB")
+    parser.add_argument("--stop-after-over-limit", type=int,
+                        help="stop after this many completed files exceed --rss-limit-mib")
     args = parser.parse_args()
     if not 0 < args.interval_ms < float("inf") or (args.limit is not None and args.limit < 1):
         parser.error("sample interval and any file limit must be positive")
+    if args.rss_limit_mib is not None and not 0 < args.rss_limit_mib * MIB < float("inf"):
+        parser.error("--rss-limit-mib must be finite and positive")
+    if args.stop_after_over_limit is not None and (
+        args.rss_limit_mib is None or args.stop_after_over_limit < 1
+    ):
+        parser.error("--stop-after-over-limit requires a positive count and --rss-limit-mib")
+    rss_limit = args.rss_limit_mib * MIB if args.rss_limit_mib is not None else None
 
     root = args.root.resolve()
+    if not root.is_dir():
+        parser.error(f"source directory does not exist: {root}")
+    excluded_dirs = {args.out.resolve()}
+    overlay = args.overlay.resolve() if args.overlay is not None else None
+    if overlay is not None:
+        if not overlay.is_dir() or overlay == root:
+            parser.error("--overlay must be a directory separate from --root")
+        excluded_dirs.add(overlay)
+    for entry in args.exclude_dir:
+        excluded = (root / entry).resolve()
+        if entry.is_absolute() or not excluded.is_relative_to(root) or excluded == root:
+            parser.error(f"--exclude-dir must name a subdirectory of --root: {entry}")
+        excluded_dirs.add(excluded)
     binary = str(args.binary.resolve())
     if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
         parser.error(f"native parser is missing or is not executable: {binary}")
     read_rss = rss_reader()
     if read_rss(os.getpid()) is None:
         parser.error("could not read the Python process RSS")
-    revision = subprocess.check_output(
-        ["git", "-C", root, "rev-parse", "HEAD"], text=True
-    ).strip()
-    files = tracked_sources(root, args.header_language)[:args.limit]
+    try:
+        files = source_files(root, args.header_language, excluded_dirs)
+    except OSError as error:
+        parser.error(str(error))
+    replacements = {}
+    if overlay is not None:
+        for path in overlay.rglob("*"):
+            if path.is_dir() and not path.is_symlink():
+                continue
+            name = path.relative_to(overlay).as_posix()
+            if path.is_symlink() or not path.is_file():
+                parser.error(f"overlay entry must be a regular file: {name}")
+            replacements[name] = path
+        if not replacements:
+            parser.error("overlay contains no replacement files")
+        matched = {name for name, _ in files if name in replacements}
+        if unmatched := replacements.keys() - matched:
+            parser.error(f"overlay entry must replace a discovered source file: {min(unmatched)}")
+    files = files[:args.limit]
     if not files:
-        parser.error(f"no matching Git-tracked files in {root}")
+        parser.error(f"no matching source files in {root}")
     args.out.mkdir(parents=True)
 
     print(f"Parsing {len(files):,} files from {root}, one process at a time", flush=True)
     recovered = failures = 0
+    completed = over_limit = 0
+    interrupted = stopped_for_limit = False
     highest = None
     with (args.out / "rss.csv").open("w", newline="") as samples, (
         args.out / "files.csv"
-    ).open("w", newline="") as results:
+    ).open("w", newline="", encoding="utf-8", errors="surrogateescape") as results:
         sample_writer = csv.writer(samples)
         sample_writer.writerow(("elapsed_s", "pid", "process", "file_id", "rss_bytes"))
         result_writer = csv.writer(results)
@@ -196,8 +257,17 @@ def main():
         timeline = Timeline(sample_writer, read_rss, args.interval_ms / 1000)
         timeline.sample_parent(force=True)
         for file_id, (name, language) in enumerate(files, 1):
-            result = parse_file(binary, root, file_id, name, language, timeline)
+            source = replacements.get(name) or root / name
+            progress_label = f"[{file_id:,}/{len(files):,}] {name}"
+            try:
+                result = parse_file(binary, source, file_id, name, language, timeline, rss_limit,
+                                    progress_label)
+            except KeyboardInterrupt:
+                interrupted = True
+                print("Interrupted. Saving completed-file results.", file=sys.stderr)
+                break
             result_writer.writerow(result)
+            completed += 1
             exit_code, peak, _ = result[-3:]
             if highest is None or peak > highest[-2]:
                 highest = result
@@ -205,8 +275,18 @@ def main():
                 recovered += 1
             elif exit_code != 0:
                 failures += 1
-                print(f"{name}: parser exited {exit_code}", file=sys.stderr)
-            if file_id % 1000 == 0:
+                print(f"{progress_label}: parser exited {exit_code}", file=sys.stderr)
+            if rss_limit is not None:
+                exceeds = peak > rss_limit
+                over_limit += exceeds
+                status = "OVER" if exceeds else "OK"
+                results.flush()
+                print(f"{status:<4}  {peak / MIB:7.2f} MiB  "
+                      f"[{over_limit:,} over]  {progress_label}", flush=True)
+                if exceeds and over_limit == args.stop_after_over_limit:
+                    stopped_for_limit = True
+                    break
+            elif file_id % 1000 == 0:
                 samples.flush()
                 results.flush()
                 print(f"{file_id:,}/{len(files):,}  {timeline.elapsed():.1f}s", flush=True)
@@ -214,20 +294,33 @@ def main():
         elapsed = timeline.elapsed()
 
     summary = {
-        "root": str(root), "head": revision, "platform": sys.platform,
+        "root": str(root), "platform": sys.platform,
         "header_language": args.header_language, "parser_interval_ms": args.interval_ms,
         "python_interval_ms": max(20, args.interval_ms),
-        "files": len(files), "recovered": recovered, "failed": failures,
-        "clean": len(files) - recovered - failures, "elapsed_s": elapsed,
+        "files": completed, "recovered": recovered, "failed": failures,
+        "clean": completed - recovered - failures, "elapsed_s": elapsed,
         "python_peak_sampled_rss_bytes": timeline.parent_peak,
-        "max_parser_peak_rss_bytes": highest[-2], "max_parser_peak_path": highest[2],
+        "max_parser_peak_rss_bytes": highest[-2] if highest else 0,
+        "max_parser_peak_path": highest[2] if highest else None,
     }
+    if args.revision:
+        summary["head"] = args.revision
+    if overlay is not None:
+        summary["replacement_files"] = sorted(name for name, _ in files[:completed]
+                                              if name in replacements)
+    if rss_limit is not None:
+        summary["rss_limit_mib"] = args.rss_limit_mib
+        summary["files_over_rss_limit"] = over_limit
+    if interrupted or stopped_for_limit:
+        summary["files_planned"] = len(files)
+        summary["stopped"] = "interrupted" if interrupted else "rss_limit"
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2), flush=True)
 
     from plot_rss import render
-    render(args.out)
-    return bool(failures)
+    if completed:
+        render(args.out)
+    return 130 if interrupted else 3 if stopped_for_limit else bool(failures)
 
 
 if __name__ == "__main__":

@@ -18,28 +18,42 @@ peak of 39.25 MiB.
 
 ## Build and run
 
-Building the native parser requires CMake 3.18+ and a C11 compiler. It builds
-from the checksum-verified Tree-sitter runtime and C/C++ grammar sources
-bundled in [`vendor/`](vendor/README.md). GitHub Actions builds the native
-parser on Windows, Linux, and macOS.
+Building the native parser requires CMake 3.18+ and a C11 compiler. The
+project bundles the pinned Tree-sitter runtime and generated C and C++
+grammars in `vendor/`. CMake verifies the archives, extracts them into the
+build directory, and compiles them into the executable. The build works
+offline from a source checkout or a source ZIP.
 
-The RSS benchmark requires Python 3.10+ and Git on macOS or Linux.
+The RSS benchmark and plotting scripts use Python 3.10+ with its standard
+library. RSS measurement runs on macOS and Linux, including WSL.
 
 ```sh
 cmake -S . -B build
 cmake --build build --config Release --parallel 1
-python3 benchmark.py --root ../llvm-project --out results-repeat
+python3 benchmark.py --root /path/to/source --out results-repeat
 ```
 
 Choose a new output directory for each run. Defaults are `../llvm-project`,
 `build/ts_parse`, and `results`, relative to these scripts. Use
-`--limit 100 --out build/quick-run` for a short run.
+`--limit 100 --out build/quick-run` for a short run. With a multi-config
+generator, pass `--binary build/Release/ts_parse`.
 
 To print an individual syntax tree:
 
 ```sh
 build/ts_parse cpp ../llvm-project/llvm/lib/Support/CommandLine.cpp --tree
 ```
+
+On Windows, a Visual Studio C compiler can build the standalone parser.
+Run these commands from a Visual Studio Developer PowerShell:
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release --parallel 1
+.\build\Release\ts_parse.exe cpp C:\path\to\source.cpp --tree
+```
+
+For RSS measurement on Windows, build and run the Linux benchmark inside WSL.
 
 Exit code 0 means the tree has no syntax errors, 2 means the tree contains
 recovery nodes or missing syntax, and 1 means parsing or reading the file
@@ -49,10 +63,32 @@ preprocessor or resolve includes.
 
 ## File selection
 
-The benchmark reads regular, non-symlink working-tree files from Git's tracked
-path list. It includes source, tests, headers, modules, and common include
-fragments. Local build outputs and untracked files are excluded. The recorded
-Git commit identifies HEAD, and tracked local edits are included in the inputs.
+The benchmark recursively discovers regular, non-symlink files in any
+directory, including untracked files and source archives extracted outside a
+repository. It skips version-control metadata directories and the output
+directory. Files are sorted by their relative paths before parsing.
+Use repeatable `--exclude-dir` options to skip build or generated directories:
+
+```sh
+python3 benchmark.py --root ../llvm-project --exclude-dir build --exclude-dir tmp --out results-repeat
+```
+
+Use `--revision LABEL` to record an optional source revision in the summary.
+The original published LLVM measurements used Git's tracked-file list.
+
+### Watch a parser RSS threshold
+
+```sh
+python3 benchmark.py --root /path/to/source --out results-50 \
+  --rss-limit-mib 50 --stop-after-over-limit 5
+```
+
+The driver prints `OK` or `OVER` with each completed file's peak parser
+RSS. A sampled crossing also prints `LIVE OVER` while parsing. The
+threshold is a measurement target. The optional stop count stops the run
+after that many completed files exceed the threshold and exits with status
+3. Ctrl-C also saves the completed-file results. To raise the threshold,
+start another run with a higher value and a new output directory.
 
 Lowercase `.c` selects the C grammar. Ambiguous `.h` headers default to C++;
 use `--header-language c` to select C for those headers. The other supported
@@ -66,7 +102,7 @@ See `CPP_EXTENSIONS` in `benchmark.py` for the full list.
 | `rss.svg` | One elapsed-time axis and a logarithmic RSS axis in MiB. The chart shows live parser samples, each child's lifetime peak at its exit time, and a dashed line for the median of those peaks. |
 | `rss.csv` | Timestamped RSS in bytes, PID, process type and file ID. |
 | `files.csv` | File ID, PID, path, grammar, start and end on the same clock, exit status, OS-reported lifetime peak RSS in bytes, and live sample count. File IDs distinguish processes even when the OS reuses PIDs. |
-| `summary.json` | Revision, timings, file counts, and maximum RSS. |
+| `summary.json` | Timings, file counts, maximum RSS, and the optional revision label. |
 
 The clock starts after file discovery and stops before plotting. The driver
 requests child RSS samples every 2 ms and samples its own RSS every 20 ms
@@ -145,3 +181,46 @@ The transform keeps a representative entry and preserves line breaks across
 the removed region. Later byte offsets change, and the shortened input loses
 the omitted entries and their syntax nodes. Use it for structural analysis
 that can omit those payloads.
+
+### Run the full benchmark with shortened tables
+
+For another source directory, create a JSON manifest keyed by source paths
+relative to `--root`. Select array names or a string-pair include fragment.
+
+```json
+{
+  "generated/lookup.cpp": {"arrays": ["lookupTable"]},
+  "generated/pairs.inc": {"string_pairs": true}
+}
+```
+
+```sh
+python3 benchmark_preprocess.py --root /path/to/source \
+  --manifest tables.json --stage shortened-inputs
+python3 benchmark.py --root /path/to/source --overlay shortened-inputs \
+  --out results-50 --rss-limit-mib 50 --stop-after-over-limit 5
+```
+
+The RSS threshold applies to the parser. The staging command reports its
+own RSS separately and keeps the originals in the source directory.
+
+Stage the six validated replacements under their relative LLVM paths.
+`--overlay` keeps the original file order and grammar selection and uses
+the staged copy only for a matching path.
+
+```sh
+python3 benchmark.py --out results-original
+table_stage=$(mktemp -d)
+python3 benchmark_preprocess.py --stage "$table_stage/overlay" > "$table_stage/preprocessing.json"
+python3 benchmark.py --overlay "$table_stage/overlay" --out results-shortened
+cp "$table_stage/preprocessing.json" results-shortened/preprocessing.json
+python3 compare_shortened.py results-original results-shortened
+```
+
+`rss-linear.svg` shows the shortened run on its own linear axis.
+`rss-comparison.svg` shows both complete runs on the same scale.
+`rss-overlay.svg` overlays the two peak RSS measurements for each file
+at that file's completion point in the original run.
+`paired-files.csv` matches process time and peak RSS by source file.
+Staging occurs before the parser timeline. Its process time and peak RSS
+are recorded in `preprocessing.json`.
